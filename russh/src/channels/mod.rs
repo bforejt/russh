@@ -115,6 +115,16 @@ pub enum ChannelMsg {
     OpenFailure(ChannelOpenFailure),
 }
 
+impl ChannelMsg {
+    /// Only these messages consume receive-window bytes instead of a control slot.
+    fn window_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Data { data } | Self::ExtendedData { data, .. } => Some(data.len()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct WindowSizeRef {
     value: Arc<Mutex<u32>>,
@@ -151,10 +161,11 @@ impl WindowSizeRef {
 pub(crate) struct ChannelFlow {
     /// Bytes taken by the reader and not yet credited to the peer.
     consumed: AtomicUsize,
-    /// Wake the session loop when `consumed` reaches this (half the window).
-    threshold: usize,
+    /// The full byte window, including the last byte of an odd-sized window.
+    window_size: usize,
     /// Bound on queued non-data messages (`channel_buffer_size`); data is bounded by the window.
     soft_cap: usize,
+    queued_controls: AtomicUsize,
     /// One per client session.
     wake: Arc<Notify>,
 }
@@ -163,8 +174,9 @@ impl ChannelFlow {
     pub(crate) fn new(window_size: u32, soft_cap: usize, wake: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
             consumed: AtomicUsize::new(0),
-            threshold: (window_size as usize / 2).max(1),
+            window_size: window_size as usize,
             soft_cap,
+            queued_controls: AtomicUsize::new(0),
             wake,
         })
     }
@@ -172,17 +184,37 @@ impl ChannelFlow {
     /// Queue capacity: every data message carries at least one byte of window.
     pub(crate) fn capacity(&self) -> usize {
         self.soft_cap
-            .saturating_add(self.threshold.saturating_mul(2))
-            .min(usize::MAX >> 4)
+            .saturating_add(self.window_size)
+            .clamp(1, usize::MAX >> 4)
+    }
+
+    fn threshold(&self) -> usize {
+        (self.window_size / 2).max(1)
+    }
+
+    fn reserve_control(&self, informational: bool) -> bool {
+        // A write-only client can accumulate window notifications. Leave room for
+        // a request reply, exit status, EOF and close even if it never reads them.
+        let limit = if informational {
+            self.soft_cap.saturating_sub(4)
+        } else {
+            self.soft_cap
+        };
+        // The queue synchronizes message contents. This counter only allocates slots.
+        if self.queued_controls.fetch_add(1, Ordering::Relaxed) < limit {
+            return true;
+        }
+        self.queued_controls.fetch_sub(1, Ordering::Relaxed);
+        false
     }
 
     fn on_recv(&self, msg: &ChannelMsg) {
-        let n = match msg {
-            ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => data.len(),
-            _ => return,
+        let Some(n) = msg.window_bytes() else {
+            self.queued_controls.fetch_sub(1, Ordering::Relaxed);
+            return;
         };
         let prev = self.consumed.fetch_add(n, Ordering::AcqRel);
-        if prev < self.threshold && prev + n >= self.threshold {
+        if prev < self.threshold() && prev + n >= self.threshold() {
             self.wake.notify_one();
         }
     }
@@ -190,7 +222,7 @@ impl ChannelFlow {
     /// Session side: the bytes to credit now (all consumed bytes once the threshold is reached,
     /// or unconditionally with `force`), resetting the count.
     pub(crate) fn take_credit(&self, force: bool) -> usize {
-        if force || self.consumed.load(Ordering::Acquire) >= self.threshold {
+        if force || self.consumed.load(Ordering::Acquire) >= self.threshold() {
             self.consumed.swap(0, Ordering::AcqRel)
         } else {
             0
@@ -791,6 +823,95 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    fn control_queue(window: u32, limit: usize) -> (ChannelRef, ChannelReadHalf) {
+        let flow = ChannelFlow::new(window, limit, Arc::new(Notify::new()));
+        let (tx, receiver) = mpsc::channel(flow.capacity());
+        (
+            ChannelRef::with_flow(tx, flow.clone()),
+            ChannelReadHalf {
+                receiver,
+                flow: Some(flow),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn control_queue_is_bounded_independently_of_data() {
+        let (channel, reader) = control_queue(7, 2);
+        for msg in [
+            ChannelMsg::Data {
+                data: Bytes::from_static(b"a"),
+            },
+            ChannelMsg::Success,
+            ChannelMsg::ExtendedData {
+                ext: 1,
+                data: Bytes::from_static(b"b"),
+            },
+            ChannelMsg::Failure,
+        ] {
+            channel.deliver(msg).await.unwrap();
+        }
+        assert!(matches!(
+            channel.deliver(ChannelMsg::Eof).await,
+            Err(Error::Inconsistent)
+        ));
+        assert_eq!(
+            reader.receiver.len(),
+            4,
+            "two data messages and at most two controls"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_queue_reuses_slots_after_wait_and_poll() {
+        let (channel, mut reader) = control_queue(3, 1);
+        channel.deliver_info(ChannelMsg::WindowAdjusted { new_size: 1 });
+        channel.deliver(ChannelMsg::Success).await.unwrap();
+        assert!(matches!(reader.wait().await, Some(ChannelMsg::Success)));
+        channel.deliver(ChannelMsg::Failure).await.unwrap();
+        assert!(matches!(
+            std::future::poll_fn(|cx| reader.poll_recv(cx)).await,
+            Some(ChannelMsg::Failure)
+        ));
+        channel.deliver(ChannelMsg::Eof).await.unwrap();
+        // With a full control queue, the entire odd-sized byte window still fits.
+        for _ in 0..3 {
+            channel
+                .deliver(ChannelMsg::Data {
+                    data: Bytes::from_static(b"x"),
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(reader.receiver.len(), 4);
+        drop(reader);
+        channel.deliver(ChannelMsg::Close).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn control_queue_keeps_space_for_terminal_messages() {
+        for limit in [2, 5] {
+            let (channel, reader) = control_queue(8, limit);
+            for new_size in 1..=10 {
+                channel.deliver_info(ChannelMsg::WindowAdjusted { new_size });
+            }
+            if limit == 5 {
+                channel.deliver(ChannelMsg::Success).await.unwrap();
+                channel
+                    .deliver(ChannelMsg::ExitStatus { exit_status: 0 })
+                    .await
+                    .unwrap();
+            }
+            channel.deliver(ChannelMsg::Eof).await.unwrap();
+            channel.deliver(ChannelMsg::Close).await.unwrap();
+            assert_eq!(reader.receiver.len(), limit);
+            assert!(matches!(
+                channel.deliver(ChannelMsg::Failure).await,
+                Err(Error::Inconsistent)
+            ));
+        }
+    }
 
     fn test_write_half(
         window_size: WindowSizeRef,

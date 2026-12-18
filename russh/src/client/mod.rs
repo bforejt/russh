@@ -781,12 +781,16 @@ impl<H: Handler> Handle<H> {
 
     async fn wait_channel_confirmation(
         &self,
-        mut receiver: Receiver<ChannelMsg>,
+        receiver: Receiver<ChannelMsg>,
         window_size_ref: WindowSizeRef,
         flow: Arc<ChannelFlow>,
     ) -> Result<Channel<Msg>, crate::Error> {
+        let mut read_half = ChannelReadHalf {
+            receiver,
+            flow: Some(flow),
+        };
         loop {
-            match receiver.recv().await {
+            match read_half.wait().await {
                 Some(ChannelMsg::Open {
                     id,
                     max_packet_size,
@@ -801,10 +805,7 @@ impl<H: Handler> Handle<H> {
                             max_packet_size,
                             window_size: window_size_ref,
                         },
-                        read_half: ChannelReadHalf {
-                            receiver,
-                            flow: Some(flow),
-                        },
+                        read_half,
                     });
                 }
                 Some(ChannelMsg::OpenFailure(reason)) => {
@@ -2871,7 +2872,9 @@ pub struct Config {
     pub window_size: u32,
     /// The maximal size of a single packet.
     pub maximum_packet_size: u32,
-    /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
+    /// Maximum unread control messages per channel. Data is bounded separately by
+    /// `window_size`. Window notifications are best effort. If a required control
+    /// message exceeds the limit the session ends with `Error::Inconsistent`.
     pub channel_buffer_size: usize,
     /// Lists of preferred algorithms.
     pub preferred: negotiation::Preferred,
