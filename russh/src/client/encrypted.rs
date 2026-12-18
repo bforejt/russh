@@ -573,7 +573,7 @@ impl Session {
                             max_packet_size: msg.maximum_packet_size,
                             window_size: msg.initial_window_size,
                         })
-                        .await;
+                        .await?;
                 } else {
                     error!("no channel for id {local_id:?}");
                 }
@@ -604,7 +604,7 @@ impl Session {
                 // consumers waiting on `Channel::wait()` receive an explicit
                 // `ChannelMsg::Close` instead of just seeing `None`.
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.deliver(ChannelMsg::Close).await;
+                    chan.deliver(ChannelMsg::Close).await?;
                 }
                 self.channels.remove(&channel_num);
                 client.channel_close(channel_num, self).await
@@ -618,7 +618,7 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.deliver(ChannelMsg::Eof).await;
+                    chan.deliver(ChannelMsg::Eof).await?;
                 }
                 client.channel_eof(channel_num, self).await
             }
@@ -644,7 +644,7 @@ impl Session {
                 if let Some(sender) = self.channels.remove(&channel_num) {
                     sender
                         .deliver(ChannelMsg::OpenFailure(reason_code.clone()))
-                        .await;
+                        .await?;
                 }
 
                 client
@@ -665,7 +665,8 @@ impl Session {
                 }
 
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.deliver(ChannelMsg::Data { data: data.clone() }).await;
+                    chan.deliver(ChannelMsg::Data { data: data.clone() })
+                        .await?;
                 }
 
                 client.data(channel_num, &data, self).await
@@ -689,7 +690,7 @@ impl Session {
                         ext: extended_code,
                         data: data.clone(),
                     })
-                    .await;
+                    .await?;
                 }
 
                 client
@@ -710,7 +711,7 @@ impl Session {
                         let client_can_do = map_err!(u8::decode(&mut r))? != 0;
                         map_err!(ensure_end(&r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            chan.deliver(ChannelMsg::XonXoff { client_can_do }).await;
+                            chan.deliver(ChannelMsg::XonXoff { client_can_do }).await?;
                         }
                         client.xon_xoff(channel_num, client_can_do, self).await
                     }
@@ -719,7 +720,7 @@ impl Session {
                         let exit_status = map_err!(u32::decode(&mut r))?;
                         map_err!(ensure_end(&r))?;
                         if let Some(chan) = self.channels.get(&channel_num) {
-                            chan.deliver(ChannelMsg::ExitStatus { exit_status }).await;
+                            chan.deliver(ChannelMsg::ExitStatus { exit_status }).await?;
                         }
                         client.exit_status(channel_num, exit_status, self).await
                     }
@@ -738,7 +739,7 @@ impl Session {
                                 error_message: error_message.to_string(),
                                 lang_tag: lang_tag.to_string(),
                             })
-                            .await;
+                            .await?;
                         }
                         client
                             .exit_signal(
@@ -872,7 +873,7 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.deliver(ChannelMsg::Success).await;
+                    chan.deliver(ChannelMsg::Success).await?;
                 }
                 client.channel_success(channel_num, self).await
             }
@@ -884,7 +885,7 @@ impl Session {
                     return Ok(());
                 }
                 if let Some(chan) = self.channels.get(&channel_num) {
-                    chan.deliver(ChannelMsg::Failure).await;
+                    chan.deliver(ChannelMsg::Failure).await?;
                 }
                 client.channel_failure(channel_num, self).await
             }

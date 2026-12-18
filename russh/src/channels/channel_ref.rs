@@ -4,7 +4,7 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
 use super::{ChannelFlow, WindowSizeRef};
-use crate::ChannelMsg;
+use crate::{ChannelMsg, Error};
 
 /// A handle to the [`super::Channel`]'s to be able to transmit messages
 /// to it and update it's `window_size`.
@@ -44,23 +44,38 @@ impl ChannelRef {
         self.flow.is_some() && !self.sender.is_closed()
     }
 
-    /// Hand a message to the reader. With flow control this does not wait for the reader:
-    /// data is bounded by the window and other messages by `channel_buffer_size`, so the queue
-    /// is full only if the peer exceeds both, and then this waits as before.
-    pub(crate) async fn deliver(&self, msg: ChannelMsg) {
+    /// Never park the session loop behind a flow-controlled reader. Data consumes
+    /// the byte window. Losing a required reply would desynchronize the channel,
+    /// so exceeding the control limit fails the session.
+    pub(crate) async fn deliver(&self, msg: ChannelMsg) -> Result<(), Error> {
         if self.flow.is_none() {
             let _ = self.sender.send(msg).await;
-        } else if let Err(TrySendError::Full(msg)) = self.sender.try_send(msg) {
-            let _ = self.sender.send(msg).await;
+            return Ok(());
         }
+        self.try_deliver(msg)
     }
 
-    /// Informational messages are dropped rather than queued beyond `channel_buffer_size`.
-    pub(crate) fn deliver_info(&self, msg: ChannelMsg) {
-        let queued = self.sender.max_capacity() - self.sender.capacity();
-        if self.flow.as_ref().is_none_or(|f| queued < f.soft_cap) {
-            let _ = self.sender.try_send(msg);
+    fn try_deliver(&self, msg: ChannelMsg) -> Result<(), Error> {
+        // Reserve the queue slot first so closed readers require no accounting
+        // and the control count is published before the reader can release it.
+        let permit = match self.sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(TrySendError::Closed(())) => return Ok(()),
+            Err(TrySendError::Full(())) => return Err(Error::Inconsistent),
+        };
+        if let Some(flow) = &self.flow
+            && msg.window_bytes().is_none()
+            && !flow.reserve_control(matches!(msg, ChannelMsg::WindowAdjusted { .. }))
+        {
+            return Err(Error::Inconsistent);
         }
+        permit.send(msg);
+        Ok(())
+    }
+
+    /// Window changes have already been applied to the writer. Their notifications are optional.
+    pub(crate) fn deliver_info(&self, msg: ChannelMsg) {
+        let _ = self.try_deliver(msg);
     }
 }
 
